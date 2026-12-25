@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<script>
+// 共有フォルダー版：claude.ai の保存機能の代わりに、選んだフォルダーの data へ1件1ファイルで保存する（画面の処理は元のまま）
+{
+const APP='hbm-mitsumori-main',POLL=4000,COLS=['quotes','owners'];
+const idb=f=>new Promise((ok,ng)=>{const r=indexedDB.open('hbm-mitsumori-main',1);r.onupgradeneeded=()=>r.result.createObjectStore('h');r.onerror=()=>ng(r.error);
+  r.onsuccess=()=>{const t=r.result.transaction('h','readwrite'),q=f(t.objectStore('h'));t.oncomplete=()=>ok(q.result);t.onerror=t.onabort=()=>ng(t.error)}});
+const remember=h=>idb(s=>s.put(h,'dir')).catch(()=>{}),recall=()=>idb(s=>s.get('dir')).catch(()=>null);
+const readJson=async h=>JSON.parse(await(await h.getFile()).text());
+async function locate(dir){ // 選んだフォルダーが進捗表のものか確かめる（data そのものを選んでもよい）
+  for(const d of [()=>dir.getDirectoryHandle('data'),()=>dir,async()=>(await dir.getDirectoryHandle('mitsumori-shinchoku')).getDirectoryHandle('data')]){
+    try{const x=await d();if((await readJson(await x.getFileHandle('tracker.json'))).app===APP)return x}
+    catch(e){if(!['NotFoundError','TypeMismatchError','SyntaxError'].includes(e.name))throw e}}
+  return null}
+const cache={quotes:new Map(),owners:new Map()},subs=[],dirs={};const WEB=location.protocol!=='file:';let root=null,ready=false,fails=0,chain=Promise.resolve(),asking=null;
+const queue=f=>{const p=chain.then(f);chain=p.catch(()=>{});return p}; // 読みと書きを順番に行う
+const snap=c=>({metadata:{fromCache:false},docs:[...cache[c]].filter(([,v])=>v.data).map(([id,v])=>({id,data:()=>({...v.data})}))});
+const emit=c=>{for(const s of subs)if(s.c===c)s.ok(snap(c))};
+const dir=async c=>dirs[c]??=await root.getDirectoryHandle(c,{create:true});
+const viewText=()=>'hbmView('+JSON.stringify(Object.fromEntries(COLS.map(c=>[c,Object.fromEntries([...cache[c]].filter(([,v])=>v.data).sort(([a],[b])=>a<b?-1:1).map(([id,v])=>[id,v.data]))])))+');\n';
+const loadView=()=>new Promise((ok,ng)=>{ // 許可がまだのとき：一覧の写しを読む
+  let got=null;window.hbmView=v=>{got=v};const e=document.createElement('script');e.charset='utf-8';e.src='mitsumori-shinchoku/data/view.js?'+Date.now();
+  e.onload=()=>{e.remove();got?ok(got):ng(new Error('view'))};e.onerror=()=>{e.remove();ng(new Error('view'))};document.head.append(e)});
+async function scanView(){
+  const v=await loadView(),changed=new Set();if(root)return changed;
+  for(const c of COLS){const a=JSON.stringify(Object.entries(v[c]||{})),b=JSON.stringify([...cache[c]].map(([id,x])=>[id,x.data]));
+    if(a!==b){cache[c]=new Map(Object.entries(v[c]||{}).map(([id,data])=>[id,{key:'',data}]));changed.add(c)}}
+  return changed}
+async function scanFolder(){
+  const changed=new Set();
+  for(const c of COLS){
+    const seen=new Set();
+    for await(const [name,h] of (await dir(c)).entries()){
+      const m=/^([A-Za-z0-9]{1,40})\.json$/.exec(name);if(!m||h.kind!=='file')continue;
+      const id=m[1],old=cache[c].get(id);seen.add(id);
+      try{const f=await h.getFile(),key=f.lastModified+':'+f.size;if(old&&old.key===key)continue;
+        const data=JSON.parse(await f.text());if(!old||JSON.stringify(old.data)!==JSON.stringify(data))changed.add(c);cache[c].set(id,{key,data})}
+      catch(e){if(e.name==='NotFoundError')seen.delete(id)} // 書き込み途中などは次回読み直す
+    }
+    for(const id of [...cache[c].keys()])if(!seen.has(id)){cache[c].delete(id);changed.add(c)}
+  }
+  await syncView();return changed}
+async function writeText(d,name,t){const w=await(await d.getFileHandle(name,{create:true})).createWritable();
+  try{await w.write(t);await w.close()}catch(e){try{await w.abort()}catch{}throw e}}
+async function syncView(){ // 写しが実データとずれていたら書き直す（同時保存で古くなっても、次の確認で直る）
+  try{const t=viewText();let old='';try{old=await(await(await root.getFileHandle('view.js')).getFile()).text()}catch{}
+    if(old!==t)await writeText(root,'view.js',t)}catch(e){console.warn('view',e)}}
+async function tick(){
+  if(WEB&&!root)return;
+  try{const ch=await queue(()=>root?scanFolder():scanView()),back=!ready||fails>=3;fails=0;ready=true;for(const c of COLS)if(back||ch.has(c))emit(c)}
+  catch(e){console.error(e);if(++fails===3)for(const s of subs)s.ng&&s.ng(e)}}
+async function put(c,id,data){
+  await writeText(await dir(c),id+'.json',JSON.stringify(data,null,1));
+  const f=await(await(await dir(c)).getFileHandle(id+'.json')).getFile();cache[c].set(id,{key:f.lastModified+':'+f.size,data:JSON.parse(JSON.stringify(data))})}
+const latest=async(c,id)=>readJson(await(await dir(c)).getFileHandle(id+'.json'));
+const newId=()=>[...crypto.getRandomValues(new Uint8Array(20))].map(n=>(n%36).toString(36)).join('');
+let started=false;const start=()=>{if(started)return;started=true;setTimeout(tick);setInterval(()=>{if(!document.hidden)tick()},POLL);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()})};
+let saved=null;const recalled=recall().then(h=>{saved=h;return h});
+async function attach(h){const r=await locate(h);if(!r)return false;await queue(async()=>{root=r});saved=h;remember(h);if(WEB){loadEn();setTimeout(tick)}return true}
+const loadEn=async()=>{try{const t=await(await(await root.getFileHandle('en.js')).getFile()).text();window.hbmEnglish(JSON.parse(t.slice(t.indexOf('(')+1,t.lastIndexOf(')'))))}catch(e){console.warn('en',e)}};
+// Webアドレスで開いたとき：許可が残っていれば自動でつなぎ、なければフォルダーを開く画面を出す
+if(WEB)addEventListener('DOMContentLoaded',async()=>{const h=await recalled;try{if(h&&await h.queryPermission({mode:'readwrite'})==='granted'&&await attach(h))return}catch(e){console.warn(e)}askBox().catch(()=>{})});
+async function connect(){ // 保存の直前に呼ぶ。2回目以降はブラウザーの「許可」だけで済む
+  if(root)return;
+  return asking??=(async()=>{
+    await recalled;
+    if(saved){try{if(await saved.requestPermission({mode:'readwrite'})==='granted'&&await attach(saved))return}catch(e){console.warn(e)}}
+    await askBox()})().finally(()=>{asking=null})}
+const askBox=()=>new Promise((ok,ng)=>{
+  const box=document.createElement('div');box.id='folderBox';
+  box.innerHTML=`<style>#folderBox{position:fixed;inset:0;z-index:20;background:#13254dd9;display:grid;place-items:center;padding:20px}#folderBox>div{background:var(--bg);border-radius:12px;padding:24px;max-width:480px}#folderBox h2{margin:0 0 10px;display:block}#folderBox p{margin:0 0 12px}#folderBox .en{color:var(--sub);font-size:13px}#folderBox .err{color:var(--red)}#folderBox .row{display:flex;gap:10px;flex-wrap:wrap}</style>
+  <div role="dialog" aria-modal="true" aria-labelledby="fbT"><h2 id="fbT">${WEB?'共有フォルダーを開く / Open the shared folder':'保存の許可 / Permission to save'}</h2>
+  <p>${saved?WEB?'「続ける」を押し、「アクセスするたびに許可する」を選んでください。次からは自動で開きます。':'保存するには、「続ける」を押して「許可」を選んでください。':WEB?'このPCで初めて開きます。「フォルダーを選ぶ」で、共有フォルダーの mitsumori-shinchoku を選び、「許可」を押してください。':'このPCで初めて保存します。「フォルダーを選ぶ」で mitsumori-shinchoku を選び、「許可」を押してください。'}</p>
+  <p class="en" lang="en">${saved?WEB?'Press Continue, then choose Allow on every visit. After that it opens by itself.':'To save, press Continue, then Allow.':WEB?'First time on this PC: choose the mitsumori-shinchoku folder in the shared folder, then press Allow.':'First save on this PC: choose the mitsumori-shinchoku folder, then press Allow.'}</p>
+  <p class="err" role="alert" hidden></p><div class="row"><button class="pri" id="fbLast" type="button">続ける / Continue</button><button id="fbPick" type="button">フォルダーを選ぶ / Choose folder</button><button id="fbNo" type="button">やめる / Cancel</button></div></div>`;
+  document.body.append(box);
+  const err=t=>{const e=box.querySelector('.err');e.textContent=t;e.hidden=!t},last=box.querySelector('#fbLast'),pick=box.querySelector('#fbPick');
+  const use=async h=>{if(await attach(h)){box.remove();ok()}else err('このフォルダーには進捗表のデータがありません。 / This folder does not contain the tracker data.')};
+  const run=f=>async()=>{err('');try{await f()}catch(e){if(e.name==='AbortError')return;console.error(e);err(`フォルダーを開けませんでした。 / Could not open the folder. (${e.name})`)}};
+  box.querySelector('#fbNo').onclick=()=>{box.remove();ng(new Error('cancelled'))};
+  if(WEB)box.querySelector('#fbNo').remove();last.hidden=!saved;if(saved)last.focus();else{pick.classList.add('pri');pick.focus()}
+  if(!window.showDirectoryPicker){pick.disabled=last.disabled=true;err('保存には Edge か Chrome（パソコン版）が必要です。会社の設定で止められている場合もあります。 / Saving needs Edge or Chrome on a PC. Company settings may also block this.');return}
+  pick.onclick=run(async()=>use(await window.showDirectoryPicker({id:'mitsumori-main',mode:'readwrite'})));
+  last.onclick=run(async()=>{if(await saved.requestPermission({mode:'readwrite'})==='granted')await use(saved);else err('許可されませんでした。 / Permission was not given.')})});
+const FL={no:'番号',reqDate:'見積り依頼日',customer:'顧客名',project:'案件名',owner:'HBM担当',note:'備考',submitDate:'見積書提出日'};
+let me='';try{me=localStorage.getItem('hbm-editor')||''}catch{}
+const setMe=n=>{me=n;try{localStorage.setItem('hbm-editor',n)}catch{}window.dispatchEvent(new Event('hbm-editor'))};
+const nameBox=()=>new Promise((ok,ng)=>{
+  const d=document.createElement('dialog');d.className='hbox';
+  d.innerHTML='<form><h2>あなたの名前を選んでください</h2><p class="msg">変更履歴に、名前と日時を残します。履歴は、その案件のHBM担当だけに表示されます。</p><label>名前<select class="raw"></select></label><label hidden>名前を入力<input maxlength="40"></label><div class="row"><button class="pri">決定</button><button type="button">やめる</button></div></form>';
+  const sel=d.querySelector('select'),inp=d.querySelector('input'),names=[...new Set([...cache.owners.values()].map(v=>v.data&&v.data.name).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ja'));
+  sel.add(new Option('―',''));for(const n of names)sel.add(new Option(n,'n:'+n));sel.add(new Option('その他 / Other','other'));
+  if(me){if(names.includes(me))sel.value='n:'+me;else{sel.value='other';inp.value=me}}
+  const upd=()=>{inp.parentElement.hidden=sel.value!=='other'};sel.onchange=()=>{upd();if(sel.value==='other')inp.focus()};upd();
+  let done=false;d.querySelector('form').onsubmit=e=>{e.preventDefault();const n=sel.value==='other'?inp.value.trim():sel.value.slice(2);if(!n){(sel.value==='other'?inp:sel).focus();return}done=true;setMe(n);d.close();ok()};
+  d.querySelector('button[type=button]').onclick=()=>d.close();d.onclose=()=>{d.remove();if(!done)ng(new Error('cancelled'))};
+  document.body.append(d);d.showModal();sel.focus()});
+window.hbmEditor={get:()=>me,change:()=>nameBox().catch(()=>{})};
+let naming=null;const needName=()=>me?Promise.resolve():naming??=nameBox().finally(()=>{naming=null});
+const entry=(act,ch)=>({at:new Date().toISOString(),by:me,act,...(ch&&ch.length?{ch}:{})});
+const withLog=(d,old,e)=>({...d,log:[...(Array.isArray(old)?old:[]),e].slice(-50)});
+const setQ=(id,d)=>put('quotes',id,withLog(d,d.log,entry(d.log?'元に戻す':'追加')));
+async function updQ(id,d){const o=await latest('quotes',id),n={...o,...d},ch=Object.keys(FL).filter(k=>String(o[k]??'')!==String(n[k]??'')).map(k=>[k,o[k]??'',n[k]??'']);
+  if(!ch.length)return;
+  await put('quotes',id,withLog(n,o.log,entry(ch.length===1&&ch[0][0]==='submitDate'?(n.submitDate?'提出':'未提出に戻す'):'編集',ch)))}
+const write=(c,f)=>(c==='quotes'?needName():Promise.resolve()).then(connect).then(()=>queue(async()=>{await f();await syncView()})).then(()=>emit(c));
+const db={collection:c=>({
+  onSnapshot:(ok,ng)=>{subs.push({c,ok,ng});if(ready)ok(snap(c));start()},
+  doc:(id=newId())=>({id,
+    set:d=>write(c,()=>c==='quotes'?setQ(id,d):put(c,id,d)),
+    update:d=>write(c,async()=>c==='quotes'?updQ(id,d):put(c,id,{...await latest(c,id),...d})), // 直前の内容を読み直して、変えた項目だけ重ねる
+    delete:()=>write(c,async()=>{const old=await latest(c,id);
+      await writeText(await root.getDirectoryHandle('deleted',{create:true}),`${c}-${id}-${Date.now()}.json`,JSON.stringify(c==='quotes'?withLog(old,old.log,entry('削除')):old,null,1));
+      await(await dir(c)).removeEntry(id+'.json');cache[c].delete(id)})})})};
+window.claude={use:async n=>n==='db'?db:n==='user'?{can:async()=>true}:null};
+}
+</script>
+<meta charset="utf-8">
+<meta name="robots" content="noindex,nofollow">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>見積り依頼進捗表</title>
+<link rel="icon" href="data:image/png;base64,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">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: 設計部の毎日の道具。落ち着いた業務台帳、結論（未提出件数）が最初に見える
+   IDEA: 事務所の壁に貼る「見積り依頼ボード」——未提出の札と提出済みの綴り
+   PICTURE: 作業そのもの＝未提出リストが主役。上部に件数の帯
+   COLOUR and TYPE: HAMABO の紺を主色、白地、赤は経過日数の注意だけ。Noto Sans JP
+   LAYOUT: 紺の帯（タイトル＋件数）→入力行→未提出→提出済み。600px 未満は縦積み */
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#0f1520);--ink:light-dark(#141a26,#e8ecf3);--sub:light-dark(#5b6475,#9aa4b6);
+--navy:#13254d;--panel:light-dark(#eef2f8,#172133);--line:light-dark(#d8dee9,#2a3447);
+--red:light-dark(#c8102e,#ff6b7d);--ok:light-dark(#2e6f8e,#7cc0de);--warn:light-dark(#fff4d6,#3a3218)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Noto Sans JP",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(18px,3vw,36px) max(4vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+header{background:var(--navy);color:#fff}
+header .wrap{display:flex;flex-wrap:wrap;gap:16px 40px;align-items:flex-end;justify-content:space-between}
+h1{font-size:clamp(26px,3.4vw,38px);line-height:1.1;margin:0;font-weight:700;text-wrap:balance}
+header p{margin:6px 0 0;color:#c9d3e6;font-size:13px}
+.stats{display:flex;gap:28px;flex-wrap:wrap}
+.stat b{display:block;font-size:clamp(28px,4vw,44px);line-height:1;font-variant-numeric:tabular-nums}
+.stat span{font-size:13px;color:#c9d3e6}
+.stat.hot b{color:#ffd36b}
+h2{font-size:18px;margin:28px 0 10px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+h2 small{font-size:13px;color:var(--sub);font-weight:400}
+form.add .note,form.add .newo{grid-column:1/-1}
+.newo{display:flex;gap:10px;align-items:end;flex-wrap:wrap;background:var(--bg);border:1px dashed var(--line);border-radius:8px;padding:10px}.newo[hidden]{display:none}.newo label{flex:1 1 220px}
+select{font:inherit;font-size:16px;padding:9px 10px;min-height:44px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink);width:100%}
+td select{min-height:38px;padding:6px 8px;font-size:15px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 4px}.chip{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:999px;padding:2px 4px 2px 12px;font-size:14px}.chip button{min-height:32px;padding:0 10px;border:0;background:transparent;color:var(--sub)}
+form.add{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:grid;
+grid-template-columns:110px 150px minmax(0,1.2fr) minmax(0,1.6fr) minmax(0,1fr) 150px auto;gap:10px;align-items:end}
+label{font-size:12px;color:var(--sub);display:flex;flex-direction:column;gap:4px}
+input{font:inherit;font-size:16px;padding:9px 10px;min-height:44px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink);width:100%}
+input:focus-visible,button:focus-visible{outline:3px solid #6b8fd6;outline-offset:1px}
+.no{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums;padding:8px 0;color:var(--navy)}
+:root[data-theme=dark] .no{color:#9fb6e8}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .no{color:#9fb6e8}}
+button{font:inherit;min-height:44px;padding:0 16px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer;white-space:nowrap}
+button.pri{background:var(--navy);color:#fff;border-color:var(--navy);font-weight:700}
+button.sm{min-height:36px;padding:0 10px;font-size:13px}
+button:disabled{opacity:.5;cursor:not-allowed}
+.tools{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}
+.tools input{max-width:320px}
+.msg{font-size:13px;color:var(--sub)}
+.msg.err{color:var(--red)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{text-align:left;font-weight:500;color:var(--sub);font-size:12px;border-bottom:2px solid var(--ink);padding:6px 8px;white-space:nowrap}
+td{border-bottom:1px solid var(--line);padding:8px;vertical-align:middle}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+td.d{white-space:nowrap;font-variant-numeric:tabular-nums}
+tr.late td.age{color:var(--red);font-weight:700}
+tr.editing td{background:var(--warn)}
+td input{min-height:38px;padding:6px 8px;font-size:15px}
+td.sub input{max-width:160px}
+td.nt{font-size:13px;color:var(--sub);max-width:240px;overflow-wrap:anywhere}
+.acts{display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap}
+.empty{padding:22px;text-align:center;color:var(--sub);border:1px dashed var(--line);border-radius:10px}
+details summary{cursor:pointer;color:var(--sub);font-size:13px;margin-top:6px}
+.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--navy);color:#fff;padding:10px 14px;border-radius:9px;display:none;gap:12px;align-items:center;z-index:9;box-shadow:0 6px 24px #0004}
+.toast.on{display:flex}
+.toast button{min-height:34px;background:transparent;color:#ffd36b;border-color:#ffd36b55}
+.flash{animation:fl 1.2s ease-out}
+@keyframes fl{from{background:#ffe9a8}to{background:transparent}}
+@media(prefers-reduced-motion:reduce){.flash{animation:none}}
+@media(max-width:900px){form.add{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){form.add{grid-template-columns:minmax(0,1fr)}
+table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:6.5em;margin-inline-start:-7em;white-space:normal;color:var(--sub)}.stack td:empty{display:none}.stack tr{border-bottom:1px solid var(--line)}.acts{justify-content:flex-start}}
+.who{min-height:28px;padding:0 6px;border:0;background:transparent;color:var(--sub);font-size:12px;text-decoration:underline dotted;text-underline-offset:3px;width:100%;text-align:end}
+.hbox{border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);padding:22px;width:min(560px,92vw);max-height:80vh;overflow:auto}.hbox::backdrop{background:#13254dcc}
+.hbox h2{margin:0 0 10px;display:block}.hbox p{margin:0 0 12px}.hbox label{margin-bottom:12px}.hbox label[hidden]{display:none}.hbox .row{display:flex;gap:10px}
+.hbox ol{list-style:none;margin:0 0 16px;padding:0}.hbox li{border-top:1px solid var(--line);padding:10px 0;font-size:14px;overflow-wrap:anywhere}.hbox li>div{color:var(--sub);font-size:13px}
+@media(max-width:600px){.who{text-align:start;width:auto}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="band"><div class="wrap">
+  <div><h1>見積り依頼進捗表</h1><p>HBM 設計部｜全員で同時に更新できます。見積書提出日を入れると「提出済み」へ移り、提出日順に自動で並びます。</p></div>
+  <div class="stats">
+    <div class="stat hot"><b id="sOpen">–</b><span>未提出</span></div>
+    <div class="stat"><b id="sLate">–</b><span>依頼から14日超</span></div>
+    <div class="stat"><b id="sMonth">–</b><span>今月の提出</span></div>
+  </div>
+</div></header>
+
+<main class="band"><div class="wrap">
+  <form class="add" id="addForm" autocomplete="off">
+    <label>番号<input id="fNo" maxlength="20" placeholder="任意"></label>
+    <label>見積り依頼日<input type="date" id="fReq" required></label>
+    <label>顧客名<input id="fCust" required maxlength="80"></label>
+    <label>案件名<input id="fProj" required maxlength="120"></label>
+    <label>HBM担当<select id="fOwner"></select></label>
+    <label>見積書提出日<input type="date" id="fSub"></label>
+    <button class="pri" id="addBtn" type="submit">追加</button>
+    <div class="newo" id="newOwnerBox" hidden><label>新しい担当者の名前<input id="fNewOwner" maxlength="40" placeholder="例：浜松 太郎"></label><button type="button" id="newOwnerBtn">リストに追加</button><button type="button" id="newOwnerCancel">やめる</button></div>
+    <label class="note">備考<input id="fNote" maxlength="300" placeholder="仕様の確認待ち、納期の希望など"></label>
+  </form>
+  <div class="tools">
+    <input type="search" id="q" placeholder="顧客名・案件名・担当・備考で絞り込み" aria-label="絞り込み">
+    <span class="msg" id="status">接続しています…</span>
+    <span class="msg" id="editor" hidden><span>記録する名前</span> <b class="raw nm"></b> <button class="sm" type="button">変更</button></span>
+  </div>
+
+  <h2>未提出 <small>依頼日の古い順。提出日を入れると自動で「提出済み」へ移ります</small></h2>
+  <div id="openBox"></div>
+
+  <h2>提出済み <small>見積書提出日の順に自動で並びます</small>
+    <button class="sm" id="sortBtn" type="button">新しい順</button></h2>
+  <div id="doneBox"></div>
+  <details id="ownerMgr" style="margin-top:64px"><summary>HBM担当のリストを整理する</summary><div class="chips" id="ownerChips"></div><p class="msg">× でリストから外します。登録済みの案件の担当名はそのまま残ります。</p></details>
+</div></main>
+
+<div class="toast" id="toast" role="status"><span id="toastMsg"></span><button id="undoBtn" type="button">元に戻す</button></div>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const today=()=>{const d=new Date();d.setMinutes(d.getMinutes()-d.getTimezoneOffset());return d.toISOString().slice(0,10)};
+const isDate=s=>typeof s==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(s);
+const fmt=s=>isDate(s)?s.replace(/-/g,'/'):'';
+const days=(a,b)=>Math.round((Date.parse(b)-Date.parse(a))/864e5);
+const LATE=14;
+let db=null,col=null,rows=[],editId=null,desc=true,canWrite=true,lastDeleted=null,toastT=0,flashId=null;
+$('fReq').value=today();
+
+function setStatus(t,err){const s=$('status');s.textContent=t;s.className='msg'+(err?' err':'')}
+function toast(t,undo){$('toastMsg').textContent=t;$('undoBtn').style.display=undo?'':'none';$('toast').classList.add('on');clearTimeout(toastT);toastT=setTimeout(()=>$('toast').classList.remove('on'),6000)}
+
+
+let owners=[];// {id,name}
+const ownerNames=()=>[...new Set(owners.map(o=>o.name).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ja'));
+const ownerOpts=(cur)=>{const ns=ownerNames();if(cur&&!ns.includes(cur))ns.unshift(cur);
+  return `<option value="">（選択）</option>`+ns.map(n=>`<option value="${esc(n)}"${n===cur?' selected':''}>${esc(n)}</option>`).join('')+`<option value="__new">＋ 新しい担当者を追加…</option>`};
+function renderOwners(){
+  const sel=$('fOwner'),cur=sel.value==='__new'?'':sel.value;
+  sel.innerHTML=ownerOpts(cur);sel.value=cur;
+  const dis=canWrite?'':' disabled';
+  $('ownerChips').innerHTML=owners.length?owners.slice().sort((a,b)=>(a.name||'').localeCompare(b.name||'','ja')).map(o=>`<span class="chip">${esc(o.name)}<button type="button" data-rmo="${esc(o.id)}" aria-label="${esc(o.name)}をリストから外す"${dis}>×</button></span>`).join(''):'<span class="msg">まだ登録がありません。上の「HBM担当」から追加できます。</span>';
+}
+async function ensureOwner(name){
+  name=(name||'').trim();if(!name||!db)return;
+  if(owners.some(o=>o.name===name))return;
+  const ref=db.collection('owners').doc();owners.push({id:ref.id,name});renderOwners();
+  await ref.set({name,createdAt:new Date().toISOString()});
+}
+const LB={no:'番号',reqDate:'見積り依頼日',customer:'顧客名',project:'案件名',owner:'HBM担当',note:'備考',submitDate:'見積書提出日'};
+const p2=n=>String(n).padStart(2,'0'),when=t=>{const d=new Date(t);return isNaN(d)?'':`${d.getFullYear()}/${p2(d.getMonth()+1)}/${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`};
+// 履歴は、その案件のHBM担当（このPCで選んだ名前）にだけ表示する
+const mine=r=>{const n=window.hbmEditor.get().trim();return !!n&&n===String(r.owner||'').trim()};
+const who=r=>{const l=mine(r)&&Array.isArray(r.log)&&r.log.at(-1);return l?`<button class="who" type="button" data-log="${esc(r.id)}" title="${esc(when(l.at))}"><span class="raw nm">${esc(l.by)}</span> <span class="raw">${esc(when(l.at))}</span></button>`:''};
+function showLog(r){
+  const d=document.createElement('dialog');d.className='hbox';const val=v=>v===''||v==null?'<span>（空欄）</span>':`<span class="raw">${esc(isDate(v)?fmt(v):v)}</span>`;
+  d.innerHTML=`<h2>変更履歴</h2><p><span class="raw">${esc(label(r))}</span> <span class="raw">${esc(r.customer)}</span></p><ol>${r.log.slice().reverse().map(l=>`<li><b><span class="raw">${esc(when(l.at))}</span>　<span class="raw nm">${esc(l.by)}</span></b>　<span>${esc(l.act)}</span>${(Array.isArray(l.ch)?l.ch:[]).map(c=>`<div><span>${esc(LB[c[0]]||c[0])}</span>: ${val(c[1])} → ${val(c[2])}</div>`).join('')}</li>`).join('')}</ol><button type="button">閉じる</button>`;
+  d.lastElementChild.onclick=()=>d.close();d.onclose=()=>d.remove();document.body.append(d);d.showModal()}
+document.addEventListener('click',e=>{const b=e.target.closest('button[data-log]');if(!b)return;const r=rows.find(x=>x.id===b.dataset.log);if(r&&r.log&&mine(r))showLog(r)});
+const showMe=()=>{const n=window.hbmEditor.get();const e=$('editor');e.hidden=false;e.querySelector('span').hidden=!n;e.querySelector('b').textContent=n;e.querySelector('button').textContent=n?'変更':'名前を選ぶ'};
+window.addEventListener('hbm-editor',()=>{showMe();if(!editId)render()});$('editor').querySelector('button').onclick=()=>window.hbmEditor.change();showMe();
+function render(){
+  const q=$('q').value.trim().toLowerCase();
+  const hit=r=>!q||[r.customer,r.project,r.owner,r.note,String(r.no)].some(v=>String(v||'').toLowerCase().includes(q)||(window.hbmEn?window.hbmEn(v):'').toLowerCase().includes(q));
+  const open=rows.filter(r=>!isDate(r.submitDate)).sort((a,b)=>(a.reqDate||'').localeCompare(b.reqDate||'')||(a.createdAt||'').localeCompare(b.createdAt||''));
+  const done=rows.filter(r=>isDate(r.submitDate)).sort((a,b)=>(desc?-1:1)*((a.submitDate).localeCompare(b.submitDate)||(a.reqDate||'').localeCompare(b.reqDate||'')));
+  const t=today(),ym=t.slice(0,7);
+  $('sOpen').textContent=open.length;
+  $('sLate').textContent=open.filter(r=>isDate(r.reqDate)&&days(r.reqDate,t)>LATE).length;
+  $('sMonth').textContent=done.filter(r=>r.submitDate.startsWith(ym)).length;
+  const dis=canWrite?'':' disabled';
+  const editRow=(r,cols)=>`<tr class="editing" data-id="${esc(r.id)}"><td><input data-f="no" value="${esc(r.no)}"></td>
+    <td><input type="date" data-f="reqDate" value="${esc(r.reqDate)}"></td>${cols}
+    <td><input data-f="customer" value="${esc(r.customer)}"></td><td><input data-f="project" value="${esc(r.project)}"></td>
+    <td><select data-f="owner">${ownerOpts(r.owner||"")}</select></td>
+    <td><input data-f="note" value="${esc(r.note)}"></td>
+    <td class="sub"><input type="date" data-f="submitDate" value="${esc(isDate(r.submitDate)?r.submitDate:'')}"></td>
+    <td><div class="acts"><button class="sm pri" data-a="save">保存</button><button class="sm" data-a="cancel">取消</button></div></td></tr>`;
+  const openRows=open.filter(hit).map(r=>{
+    if(r.id===editId)return editRow(r,'<td></td>');
+    const age=isDate(r.reqDate)?days(r.reqDate,t):'';
+    return `<tr data-id="${esc(r.id)}" class="${age>LATE?'late':''}${r.id===flashId?' flash':''}"><td class="num">${esc(r.no)}</td><td class="d">${esc(fmt(r.reqDate))}</td>
+    <td class="num age">${age===''?'':esc(age)+'日'}</td><td>${esc(r.customer)}</td><td>${esc(r.project)}</td><td>${esc(r.owner)}</td><td class="nt">${esc(r.note)}</td>
+    <td class="sub"><input type="date" data-sub aria-label="見積書提出日"${dis}></td>
+    <td><div class="acts"><button class="sm" data-a="edit"${dis}>編集</button><button class="sm" data-a="del"${dis}>削除</button>${who(r)}</div></td></tr>`}).join('');
+  $('openBox').innerHTML=openRows?`<table class="stack"><thead><tr><th class="num">番号</th><th>見積り依頼日</th><th class="num">経過</th><th>顧客名</th><th>案件名</th><th>HBM担当</th><th>備考</th><th>見積書提出日</th><th></th></tr></thead><tbody>${openRows}</tbody></table>`
+    :`<div class="empty">${q?'条件に合う未提出の案件はありません。':'未提出の案件はありません。'}</div>`;
+  const doneRows=done.filter(hit).map(r=>{
+    if(r.id===editId)return editRow(r,'<td></td>');
+    const lead=isDate(r.reqDate)?days(r.reqDate,r.submitDate):'';
+    return `<tr data-id="${esc(r.id)}"${r.id===flashId?' class="flash"':''}><td class="num">${esc(r.no)}</td><td class="d">${esc(fmt(r.reqDate))}</td>
+    <td class="num">${lead===''?'':esc(lead)+'日'}</td><td>${esc(r.customer)}</td><td>${esc(r.project)}</td><td>${esc(r.owner)}</td><td class="nt">${esc(r.note)}</td>
+    <td class="d"><b>${esc(fmt(r.submitDate))}</b></td>
+    <td><div class="acts"><button class="sm" data-a="edit"${dis}>編集</button><button class="sm" data-a="reopen"${dis}>未提出に戻す</button>${who(r)}</div></td></tr>`}).join('');
+  $('doneBox').innerHTML=doneRows?`<table class="stack"><thead><tr><th class="num">番号</th><th>見積り依頼日</th><th class="num">所要日数</th><th>顧客名</th><th>案件名</th><th>HBM担当</th><th>備考</th><th>見積書提出日</th><th></th></tr></thead><tbody>${doneRows}</tbody></table>`
+    :`<div class="empty">${q?'条件に合う提出済みの案件はありません。':'まだ提出済みの案件はありません。'}</div>`;
+  flashId=null;
+}
+
+async function write(fn,okMsg){
+  try{await fn();if(okMsg)toast(okMsg);return true}
+  catch(e){
+    if(e&&e.code==='invalid_argument'){canWrite=false;setStatus('この表を編集する権限がありません（閲覧のみ）。',true);render();return}
+    if(e&&e.code==='quota_exceeded'){setStatus('保存できる件数の上限に達しました。管理者に連絡してください。',true);return}
+    setStatus('保存できませんでした。通信を確認してもう一度お試しください。',true)}
+}
+
+async function addRow(data){
+  const ref=col.doc();await ref.set({...data,createdAt:new Date().toISOString()});flashId=ref.id;
+}
+const label=r=>r.no?`No.${r.no}`:`「${r.project||''}」`;
+
+$('addForm').addEventListener('submit',async e=>{
+  e.preventDefault();if(!col)return;
+  const data={no:$('fNo').value.trim(),reqDate:$('fReq').value,customer:$('fCust').value.trim(),project:$('fProj').value.trim(),note:$('fNote').value.trim(),owner:$('fOwner').value==='__new'?'':$('fOwner').value,submitDate:$('fSub').value||null};
+  if(!isDate(data.reqDate)||!data.customer||!data.project){setStatus('見積り依頼日・顧客名・案件名を入れてください。',true);return}
+  $('addBtn').disabled=true;
+  const saved=await write(async()=>{await ensureOwner(data.owner);await addRow(data);toast(`${label(data)} を追加しました`)});
+  $('addBtn').disabled=!canWrite;if(!saved)return;
+  $('fNote').value=$('fNo').value=$('fCust').value=$('fProj').value=$('fSub').value='';$('fCust').focus();
+});
+
+document.addEventListener('change',e=>{
+  const inp=e.target.closest('input[data-sub]');if(!inp||!inp.value||!col)return;
+  const id=inp.closest('tr').dataset.id,r=rows.find(x=>x.id===id);if(!r)return;
+  flashId=id;
+  write(()=>col.doc(id).update({submitDate:inp.value}),`${label(r)} を提出済みに移しました`);
+});
+
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button[data-a]');if(!b||!col)return;
+  const tr=b.closest('tr'),id=tr.dataset.id,r=rows.find(x=>x.id===id);if(!r)return;
+  const a=b.dataset.a;
+  if(a==='edit'){editId=id;render();return}
+  if(a==='cancel'){editId=null;render();return}
+  if(a==='save'){
+    const v={};tr.querySelectorAll('input[data-f],select[data-f]').forEach(i=>v[i.dataset.f]=i.value.trim());if(v.owner==='__new')v.owner='';
+    if(!isDate(v.reqDate)||!v.customer||!v.project){setStatus('見積り依頼日・顧客名・案件名は空にできません。',true);return}
+    v.submitDate=isDate(v.submitDate)?v.submitDate:null;editId=null;flashId=id;
+    write(async()=>{await ensureOwner(v.owner);await col.doc(id).update(v)},`${label(r)} を更新しました`);render();return}
+  if(a==='reopen'){flashId=id;write(()=>col.doc(id).update({submitDate:null}),`${label(r)} を未提出に戻しました`);return}
+  if(a==='del'){
+    if(b.dataset.armed){const {id:_,...body}=r;lastDeleted={id,body};
+      write(async()=>{await col.doc(id).delete();toast(`${label(r)} を削除しました`,true)});return}
+    b.dataset.armed='1';b.textContent='本当に削除';setTimeout(()=>{if(b.isConnected){delete b.dataset.armed;b.textContent='削除'}},4000)}
+});
+
+$('undoBtn').addEventListener('click',()=>{if(!lastDeleted||!col)return;const d=lastDeleted;lastDeleted=null;
+  $('toast').classList.remove('on');flashId=d.id;write(()=>col.doc(d.id).set(d.body),`${label(d.body)} を元に戻しました`)});
+$('fOwner').addEventListener('change',()=>{const nw=$('fOwner').value==='__new';$('newOwnerBox').hidden=!nw;if(nw)$('fNewOwner').focus()});
+const addNewOwner=async()=>{const n=$('fNewOwner').value.trim();if(!n){$('fNewOwner').focus();return}
+  await write(()=>ensureOwner(n),`「${n}」を担当リストに追加しました`);renderOwners();$('fOwner').value=n;$('fNewOwner').value='';$('newOwnerBox').hidden=true};
+$('newOwnerBtn').addEventListener('click',addNewOwner);
+$('fNewOwner').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();addNewOwner()}});
+$('newOwnerCancel').addEventListener('click',()=>{$('newOwnerBox').hidden=true;$('fNewOwner').value='';$('fOwner').value=''});
+document.addEventListener('change',e=>{const s=e.target.closest('select[data-f="owner"]');if(!s||s.value!=='__new')return;
+  const td=s.parentElement;td.innerHTML='<input data-f="owner" maxlength="40" placeholder="新しい担当者の名前">';td.firstChild.focus()});
+document.addEventListener('click',e=>{const b=e.target.closest('button[data-rmo]');if(!b||!db)return;const o=owners.find(x=>x.id===b.dataset.rmo);if(!o)return;
+  write(()=>db.collection('owners').doc(o.id).delete(),`「${o.name}」を担当リストから外しました`)});
+$('sortBtn').addEventListener('click',()=>{desc=!desc;$('sortBtn').textContent=desc?'新しい順':'古い順';render()});
+$('q').addEventListener('input',render);
+
+renderOwners();render();
+(async()=>{
+  db=await claude.use('db');
+  if(!db){setStatus('共有データに接続できません。claude.ai にサインインして開いてください。',true);$('addBtn').disabled=true;return}
+  const user=await claude.use('user');
+  const w=user?await user.can('data.write'):null;
+  if(w===false){canWrite=false;$('addBtn').disabled=true;renderOwners();setStatus('閲覧のみです（編集には共有設定で「Contributor」以上が必要です）。')}
+  col=db.collection('quotes');
+  db.collection('owners').onSnapshot(snap=>{owners=snap.docs.map(d=>({id:d.id,name:String((d.data()||{}).name||'')}));renderOwners();if(editId)return;render()},()=>{});
+  const timer=setTimeout(()=>setStatus(rows.length?'最新の状態か確認できていません。通信を確認してください。':'データに接続できません。通信を確認してください。',true),10000);
+  col.onSnapshot(snap=>{
+    rows=snap.docs.map(d=>{const x=d.data()||{};return{id:d.id,no:x.no==null?'':String(x.no),createdAt:x.createdAt,reqDate:x.reqDate,customer:x.customer,project:x.project,owner:x.owner,note:x.note,submitDate:x.submitDate,log:x.log}});
+    if(!snap.metadata.fromCache){clearTimeout(timer);if(canWrite)setStatus('最新の状態です（他の人の更新も自動で反映）')}
+    if(editId&&rows.some(r=>r.id===editId))return;editId=null;render();
+  },err=>{clearTimeout(timer);setStatus('共有データの読み込みが止まりました。ページを開き直してください。',true)});
+})();
+}
+</script>
+<!-- 言語切替（日本語 / English）ここから：画面の文言だけを切り替える。登録データと既存の処理には触れない -->
+<style>
+header.band{position:relative}
+html[data-ui=en] td.num{white-space:nowrap}html[data-ui=en] #folderBox p.en{color:inherit;font-size:inherit}html[data-ui=en] #folderBox p:not(.en,.err){display:none}
+#langBtn{position:absolute;top:5px;right:max(4vw,16px,calc(50% - 620px));min-height:26px;padding:0 12px;font-size:12px;line-height:24px;border-radius:999px;background:transparent;color:#fff;border-color:#ffffff66}
+#langBtn::after{content:"";position:absolute;inset:-6px}
+@media(max-width:1200px){html[data-ui=en] header h1{padding-right:84px}}
+@media(min-width:601px) and (max-width:900px){html[data-ui=en] th{white-space:normal}html[data-ui=en] table{font-size:13px}html[data-ui=en] td.sub input{max-width:136px}html[data-ui=en] :is(th,td){padding-inline:6px}}
+</style>
+<script>
+{
+const EN={
+'あなたの名前を選んでください':'Choose your name','変更履歴に、名前と日時を残します。履歴は、その案件のHBM担当だけに表示されます。':'Your name and the time are saved in the change history. Only the project’s HBM owner sees its history.',
+'名前':'Name','名前を入力':'Type your name','名前を選ぶ':'Choose your name','決定':'OK','記録する名前':'Saving as','変更':'Change','変更履歴':'Change history','（空欄）':'(blank)','閉じる':'Close','提出':'Submitted',
+'見積り依頼進捗表':'Quotation Request Tracker',
+'HBM 設計部｜全員で同時に更新できます。見積書提出日を入れると「提出済み」へ移り、提出日順に自動で並びます。':'HBM Design Dept. | Everyone can update at the same time. Enter a submission date to move a request to Submitted, sorted by date.',
+'未提出':'Not submitted','依頼から14日超':'Over 14 days','今月の提出':'Submitted this month',
+'番号':'No.','見積り依頼日':'Request date','顧客名':'Customer','案件名':'Project','HBM担当':'HBM owner','見積書提出日':'Submission date','備考':'Notes','経過':'Elapsed','所要日数':'Days taken',
+'任意':'Optional','追加':'Add','新しい担当者の名前':'New owner’s name','例：浜松 太郎':'e.g. Taro Hamamatsu','リストに追加':'Add to list','やめる':'Cancel',
+'仕様の確認待ち、納期の希望など':'e.g. waiting for specifications, preferred delivery date',
+'顧客名・案件名・担当・備考で絞り込み':'Filter by customer, project, etc.','絞り込み':'Filter',
+'HBM担当のリストを整理する':'Manage the HBM owner list',
+'× でリストから外します。登録済みの案件の担当名はそのまま残ります。':'Click × to remove a name from the list. Existing projects keep their owner’s name.',
+'まだ登録がありません。上の「HBM担当」から追加できます。':'No owners yet. Add one from “HBM owner” above.',
+'依頼日の古い順。提出日を入れると自動で「提出済み」へ移ります':'Oldest request first. Enter a submission date to move a request to Submitted',
+'提出済み':'Submitted','見積書提出日の順に自動で並びます':'Sorted by submission date','新しい順':'Newest first','古い順':'Oldest first',
+'（選択）':'(Select)','＋ 新しい担当者を追加…':'+ Add new owner…',
+'保存':'Save','取消':'Cancel','編集':'Edit','削除':'Delete','本当に削除':'Confirm delete','未提出に戻す':'Move back','元に戻す':'Undo',
+'条件に合う未提出の案件はありません。':'No matching requests that are not submitted.','未提出の案件はありません。':'No requests waiting for submission.',
+'条件に合う提出済みの案件はありません。':'No matching submitted requests.','まだ提出済みの案件はありません。':'No submitted requests yet.',
+'接続しています…':'Connecting…',
+'この表を編集する権限がありません（閲覧のみ）。':'You do not have permission to edit this table (view only).',
+'保存できる件数の上限に達しました。管理者に連絡してください。':'The storage limit has been reached. Please contact the administrator.',
+'保存できませんでした。通信を確認してもう一度お試しください。':'Could not save. Check your connection and try again.',
+'見積り依頼日・顧客名・案件名を入れてください。':'Enter the request date, customer and project.',
+'見積り依頼日・顧客名・案件名は空にできません。':'Request date, customer and project cannot be empty.',
+'共有データに接続できません。claude.ai にサインインして開いてください。':'Cannot connect to the shared data. Sign in to claude.ai and open this page again.',
+'閲覧のみです（編集には共有設定で「Contributor」以上が必要です）。':'View only (editing needs “Contributor” access or higher in the sharing settings).',
+'最新の状態か確認できていません。通信を確認してください。':'Cannot confirm that this is up to date. Check your connection.',
+'データに接続できません。通信を確認してください。':'Cannot connect to the data. Check your connection.',
+'最新の状態です（他の人の更新も自動で反映）':'Up to date (other people’s changes appear automatically)',
+'共有データの読み込みが止まりました。ページを開き直してください。':'Shared data stopped loading. Please reopen the page.'};
+const PAT=[[/^(.*) を追加しました$/s,'Added $1'],[/^(.*) を提出済みに移しました$/s,'Moved $1 to Submitted'],[/^(.*) を更新しました$/s,'Updated $1'],
+[/^(.*) を未提出に戻しました$/s,'Moved $1 back to Not submitted'],[/^(.*) を削除しました$/s,'Deleted $1'],[/^(.*) を元に戻しました$/s,'Restored $1'],
+[/^(.*)を担当リストに追加しました$/s,'Added $1 to the owner list'],[/^(.*)を担当リストから外しました$/s,'Removed $1 from the owner list'],[/^(.*)をリストから外す$/s,'Remove $1 from the list']];
+// ---- 登録データの英語表示：data/en.js の訳を優先し、なければブラウザー内蔵の翻訳（PC内で処理）を使う。保存データは日本語のまま ----
+let DATA={},MT={};try{MT=JSON.parse(localStorage.getItem('hbm-en')||'{}')}catch{}
+const JA=/[\u3005\u3040-\u30ff\u3400-\u9fff]/,has=(o,k)=>Object.hasOwn(o,k),wait=new Set();
+const find=k=>has(DATA,k)?DATA[k]:has(MT,k)?MT[k]:null;
+const data=ask=>s=>{const k=s.trim();if(!JA.test(k))return s;
+  const q=/^「([^]*)」$/.exec(k),t=q?q[1].trim():k,e=find(t);
+  if(e===null){if(ask)wait.add(t);return s}
+  return s.replace(k,()=>q?`“${e}”`:e)};
+const text=data(true),name=data(false);
+window.hbmEn=v=>lang==='en'?find(String(v||'').trim())||'':'';
+window.hbmEnglish=d=>{DATA=d;apply()};
+if(location.protocol==='file:'){const e=document.createElement('script');e.charset='utf-8';e.src='mitsumori-shinchoku/data/en.js?'+Date.now();e.onload=()=>{e.remove();apply()};e.onerror=()=>e.remove();document.head.append(e)}
+let tl=null,busy=false,off=false;
+async function machine(){ // 訳のない日本語だけを順に訳す
+  if(busy||off||lang!=='en'||!wait.size||!('Translator' in self))return;busy=true;
+  try{
+    if(!tl){const o={sourceLanguage:'ja',targetLanguage:'en'},a=await Translator.availability(o);
+      if(a==='unavailable'){off=true;return}
+      if(a!=='available'&&!navigator.userActivation.isActive)return; // 初回の準備には、画面のクリックが必要
+      tl=await Translator.create(o)}
+    while(wait.size&&lang==='en'){const k=wait.values().next().value;wait.delete(k);if(find(k)!==null)continue;
+      MT[k]=(await tl.translate(k)).trim()||k;try{localStorage.setItem('hbm-en',JSON.stringify(MT))}catch{}apply()}
+  }catch(e){console.warn('translate',e);if(e.name!=='NotAllowedError')off=true}finally{busy=false}}
+document.addEventListener('click',()=>setTimeout(machine));
+const pat=s=>{for(const [r,e] of PAT)if(r.test(s))return s.replace(r,(m,g)=>e.replace('$1',()=>/^「/.test(g)&&name(g)===g?g.replace(/^「([^]*)」$/,'“$1”'):name(g)));return s};
+const split=s=>{const i=s.indexOf(' / ');return i<0?s:s.slice(i+3)};
+const word=s=>{const k=s.trim();return Object.hasOwn(EN,k)?s.replace(k,()=>EN[k]):s};
+const textRule=n=>{const p=n.parentElement;if(!p||p.closest('script,style,#langBtn'))return null;
+  if(p.closest('#folderBox'))return split;
+  if(p.id==='toastMsg')return pat;
+  if(p.matches('option'))return p.value===''||p.value==='__new'?word:p.value==='other'?split:name;
+  if(p.closest('.raw'))return p.closest('.nm')?name:text;
+  if(p.closest('button'))return word;
+  if(p.matches('.chip'))return name;
+  if(p.matches('td'))return p.matches('td.num:nth-child(3)')?s=>s.replace(/^(-?\d+)日$/,'$1 d'):p.matches('td:nth-child(6)')?name:text;
+  return p.closest('td')?null:word};
+const memo=new WeakMap();
+let lang='ja';try{if(localStorage.getItem('hbm-ui-lang')==='en')lang='en'}catch{}
+function swap(node,key,cur,put,rule){
+  let m=memo.get(node);if(!m)memo.set(node,m={});
+  const ja=m[key]&&m[key].en===cur?m[key].ja:cur,en=rule(ja);
+  m[key]={ja,en};const want=lang==='en'?en:ja;if(want!==cur)put(want)}
+function apply(){
+  const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  for(let n;n=w.nextNode();){if(!n.data.trim())continue;const r=textRule(n);if(r)swap(n,'t',n.data,v=>n.data=v,r)}
+  for(const [a,r] of [['placeholder',word],['aria-label',s=>pat(word(s))],['data-l',word]])
+    for(const e of document.querySelectorAll('['+a+']'))swap(e,a,e.getAttribute(a),v=>e.setAttribute(a,v),r);
+  if(wait.size)setTimeout(machine)}
+const btn=document.createElement('button'),title=document.title;btn.type='button';btn.id='langBtn';
+const show=()=>{document.documentElement.lang=lang;document.documentElement.dataset.ui=lang;document.title=lang==='en'?word(title):title;
+  btn.textContent=lang==='en'?'日本語':'English';btn.lang=lang==='en'?'ja':'en';apply()};
+btn.addEventListener('click',()=>{lang=lang==='en'?'ja':'en';try{localStorage.setItem('hbm-ui-lang',lang)}catch{}show()});
+document.querySelector('header.band').append(btn);show();
+new MutationObserver(apply).observe(document.body,{childList:true,subtree:true});
+}
+</script>
+<!-- 言語切替ここまで -->
+</body>
+</html>

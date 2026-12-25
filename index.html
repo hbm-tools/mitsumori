@@ -32,13 +32,13 @@ async function scanFolder(){
   const changed=new Set();
   for(const c of COLS){
     const seen=new Set();
-    for await(const [name,h] of (await dir(c)).entries()){
-      const m=/^([A-Za-z0-9]{1,40})\.json$/.exec(name);if(!m||h.kind!=='file')continue;
-      const id=m[1],old=cache[c].get(id);seen.add(id);
-      try{const f=await h.getFile(),key=f.lastModified+':'+f.size;if(old&&old.key===key)continue;
+    const list=[];for await(const [name,h] of (await dir(c)).entries()){const m=/^([A-Za-z0-9]{1,40})\.json$/.exec(name);if(m&&h.kind==='file')list.push([m[1],h])}
+    const one=async([id,h])=>{const old=cache[c].get(id);seen.add(id);
+      try{const f=await h.getFile(),key=f.lastModified+':'+f.size;if(old&&old.key===key)return;
         const data=JSON.parse(await f.text());if(!old||JSON.stringify(old.data)!==JSON.stringify(data))changed.add(c);cache[c].set(id,{key,data})}
       catch(e){if(e.name==='NotFoundError')seen.delete(id)} // 書き込み途中などは次回読み直す
-    }
+    };
+    await Promise.all(Array.from({length:12},async()=>{while(list.length)await one(list.pop())}));
     for(const id of [...cache[c].keys()])if(!seen.has(id)){cache[c].delete(id);changed.add(c)}
   }
   await syncView();return changed}
@@ -59,10 +59,13 @@ const newId=()=>[...crypto.getRandomValues(new Uint8Array(20))].map(n=>(n%36).to
 let started=false;const start=()=>{if(started)return;started=true;setTimeout(tick);setInterval(()=>{if(!document.hidden)tick()},POLL);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()})};
 let saved=null;const recalled=recall().then(h=>{saved=h;return h});
-async function attach(h){const r=await locate(h);if(!r)return false;await queue(async()=>{root=r});saved=h;remember(h);if(WEB){loadEn();setTimeout(tick)}return true}
+async function attach(h){const r=await locate(h);if(!r)return false;await queue(async()=>{root=r});saved=h;remember(h);if(WEB){loadEn();await quick();setTimeout(tick)}return true}
+async function quick(){try{const t=await(await(await root.getFileHandle('view.js')).getFile()).text(),v=JSON.parse(t.slice(t.indexOf('(')+1,t.lastIndexOf(')')));
+  await queue(async()=>{for(const c of COLS)cache[c]=new Map(Object.entries(v[c]||{}).map(([id,data])=>[id,{key:'',data}]))});ready=true;for(const c of COLS)emit(c)}catch(e){console.warn('quick',e)}}
 const loadEn=async()=>{try{const t=await(await(await root.getFileHandle('en.js')).getFile()).text();window.hbmEnglish(JSON.parse(t.slice(t.indexOf('(')+1,t.lastIndexOf(')'))))}catch(e){console.warn('en',e)}};
 // Webアドレスで開いたとき：許可が残っていれば自動でつなぎ、なければフォルダーを開く画面を出す
 if(WEB)addEventListener('DOMContentLoaded',async()=>{const h=await recalled;try{if(h&&await h.queryPermission({mode:'readwrite'})==='granted'&&await attach(h))return}catch(e){console.warn(e)}askBox().catch(()=>{})});
+window.hbmFolder=WEB?()=>askBox().catch(()=>{}):null;
 async function connect(){ // 保存の直前に呼ぶ。2回目以降はブラウザーの「許可」だけで済む
   if(root)return;
   return asking??=(async()=>{
@@ -70,6 +73,7 @@ async function connect(){ // 保存の直前に呼ぶ。2回目以降はブラ�
     if(saved){try{if(await saved.requestPermission({mode:'readwrite'})==='granted'&&await attach(saved))return}catch(e){console.warn(e)}}
     await askBox()})().finally(()=>{asking=null})}
 const askBox=()=>new Promise((ok,ng)=>{
+  document.getElementById('folderBox')?.remove();
   const box=document.createElement('div');box.id='folderBox';
   box.innerHTML=`<style>#folderBox{position:fixed;inset:0;z-index:20;background:#13254dd9;display:grid;place-items:center;padding:20px}#folderBox>div{background:var(--bg);border-radius:12px;padding:24px;max-width:480px}#folderBox h2{margin:0 0 10px;display:block}#folderBox p{margin:0 0 12px}#folderBox .en{color:var(--sub);font-size:13px}#folderBox .err{color:var(--red)}#folderBox .row{display:flex;gap:10px;flex-wrap:wrap}</style>
   <div role="dialog" aria-modal="true" aria-labelledby="fbT"><h2 id="fbT">${WEB?'共有フォルダーを開く / Open the shared folder':'保存の許可 / Permission to save'}</h2>
@@ -81,7 +85,7 @@ const askBox=()=>new Promise((ok,ng)=>{
   const use=async h=>{if(await attach(h)){box.remove();ok()}else err('このフォルダーには進捗表のデータがありません。 / This folder does not contain the tracker data.')};
   const run=f=>async()=>{err('');try{await f()}catch(e){if(e.name==='AbortError')return;console.error(e);err(`フォルダーを開けませんでした。 / Could not open the folder. (${e.name})`)}};
   box.querySelector('#fbNo').onclick=()=>{box.remove();ng(new Error('cancelled'))};
-  if(WEB)box.querySelector('#fbNo').remove();last.hidden=!saved;if(saved)last.focus();else{pick.classList.add('pri');pick.focus()}
+  if(WEB&&!root)box.querySelector('#fbNo').remove();last.hidden=!saved;if(saved)last.focus();else{pick.classList.add('pri');pick.focus()}
   if(!window.showDirectoryPicker){pick.disabled=last.disabled=true;err('保存には Edge か Chrome（パソコン版）が必要です。会社の設定で止められている場合もあります。 / Saving needs Edge or Chrome on a PC. Company settings may also block this.');return}
   pick.onclick=run(async()=>use(await window.showDirectoryPicker({id:'mitsumori-main',mode:'readwrite'})));
   last.onclick=run(async()=>{if(await saved.requestPermission({mode:'readwrite'})==='granted')await use(saved);else err('許可されませんでした。 / Permission was not given.')})});
@@ -227,6 +231,7 @@ table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-bl
     <input type="search" id="q" placeholder="顧客名・案件名・担当・備考で絞り込み" aria-label="絞り込み">
     <span class="msg" id="status">接続しています…</span>
     <span class="msg" id="editor" hidden><span>記録する名前</span> <b class="raw nm"></b> <button class="sm" type="button">変更</button></span>
+    <button class="sm" id="folderBtn" type="button" hidden>フォルダーを選び直す</button>
   </div>
 
   <h2>未提出 <small>依頼日の古い順。提出日を入れると自動で「提出済み」へ移ります</small></h2>
@@ -283,6 +288,7 @@ function showLog(r){
   d.lastElementChild.onclick=()=>d.close();d.onclose=()=>d.remove();document.body.append(d);d.showModal()}
 document.addEventListener('click',e=>{const b=e.target.closest('button[data-log]');if(!b)return;const r=rows.find(x=>x.id===b.dataset.log);if(r&&r.log&&mine(r))showLog(r)});
 const showMe=()=>{const n=window.hbmEditor.get();const e=$('editor');e.hidden=false;e.querySelector('span').hidden=!n;e.querySelector('b').textContent=n;e.querySelector('button').textContent=n?'変更':'名前を選ぶ'};
+if(window.hbmFolder){$('folderBtn').hidden=false;$('folderBtn').onclick=window.hbmFolder}
 window.addEventListener('hbm-editor',()=>{showMe();if(!editId)render()});$('editor').querySelector('button').onclick=()=>window.hbmEditor.change();showMe();
 function render(){
   const q=$('q').value.trim().toLowerCase();
@@ -416,7 +422,7 @@ html[data-ui=en] td.num{white-space:nowrap}html[data-ui=en] #folderBox p.en{colo
 {
 const EN={
 'あなたの名前を選んでください':'Choose your name','変更履歴に、名前と日時を残します。履歴は、その案件のHBM担当だけに表示されます。':'Your name and the time are saved in the change history. Only the project’s HBM owner sees its history.',
-'名前':'Name','名前を入力':'Type your name','名前を選ぶ':'Choose your name','決定':'OK','記録する名前':'Saving as','変更':'Change','変更履歴':'Change history','（空欄）':'(blank)','閉じる':'Close','提出':'Submitted',
+'名前':'Name','名前を入力':'Type your name','名前を選ぶ':'Choose your name','フォルダーを選び直す':'Choose folder again','決定':'OK','記録する名前':'Saving as','変更':'Change','変更履歴':'Change history','（空欄）':'(blank)','閉じる':'Close','提出':'Submitted',
 '見積り依頼進捗表':'Quotation Request Tracker',
 'HBM 設計部｜全員で同時に更新できます。見積書提出日を入れると「提出済み」へ移り、提出日順に自動で並びます。':'HBM Design Dept. | Everyone can update at the same time. Enter a submission date to move a request to Submitted, sorted by date.',
 '未提出':'Not submitted','依頼から14日超':'Over 14 days','今月の提出':'Submitted this month',
